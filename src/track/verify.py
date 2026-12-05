@@ -116,6 +116,7 @@ _ITEM_PATTERNS: dict[str, re.Pattern[str]] = {
     "halooglasi.com": re.compile(r"/\d{9,}(?:/|$)"),
     "limundo.com": re.compile(r"/kupovina/.+/\d{6,}(?:/|$)"),
     "ebay.": re.compile(r"/itm/"),
+    "aliexpress.": re.compile(r"/item/\d+"),
     "amazon.": re.compile(r"/(?:dp|gp/product)/"),
 }
 
@@ -651,9 +652,40 @@ def assess(page: Page) -> Verdict:
         return verdict("live", "item page declares one product and nothing against it",
                        price, currency)
     live_phrase = _first(low, _LIVE_PHRASES)
-    if live_phrase:
+    if live_phrase and _looks_like_one_item(page, html):
         return verdict("live", f'page says "{live_phrase}"', price, currency)
+    if live_phrase:
+        # An AliExpress search page titles its cards "In Stock RADXA ZERO
+        # 3W ..." -- stock words on a page that is not one item prove
+        # nothing, and one such page was headlined as a find on 2026-12-05.
+        return verdict("unknown", f'page says "{live_phrase}" but is not recognisably one item')
     return verdict("unknown", f"page loaded ({title[:60] or 'untitled'}) but says nothing about stock")
+
+
+_CART_FORM_RE = re.compile(
+    r"<form[^>]*class\s*=\s*[\"'][^\"']*\bcart\b|name\s*=\s*[\"']add-to-cart[\"']"
+    r"|id\s*=\s*[\"']add-to-cart-button[\"']",
+    re.IGNORECASE,
+)
+_OG_PRODUCT_RE = re.compile(
+    r"<meta[^>]*(?:property\s*=\s*[\"']og:type[\"'][^>]*content\s*=\s*[\"'][^\"']*product"
+    r"|content\s*=\s*[\"'][^\"']*product[^\"']*[\"'][^>]*property\s*=\s*[\"']og:type)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_one_item(page: Page, html: str) -> bool:
+    """Evidence, beyond stock words, that the page is a single item.
+
+    Any one suffices: the site's known item-URL shape, an `og:type` of
+    product, or the shop's own add-to-cart form for one item. Every page in
+    the corpus that was rightly read live from its text alone had one.
+    """
+    url = page.final_url or page.url
+    pattern = _item_pattern(_host(url))
+    if pattern is not None and pattern.search(urlsplit(url).path):
+        return True
+    return bool(_OG_PRODUCT_RE.search(html) or _CART_FORM_RE.search(html))
 
 
 def _has_phrase(low: str, phrase: str) -> bool:

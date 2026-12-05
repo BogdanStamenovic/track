@@ -41,6 +41,7 @@ def _ld(availability: str, price: str = "4000", currency: str = "RSD") -> str:
         "https://www.ebay.com/sch/i.html?_nkw=pi+zero",
         "https://konovo.rs/kategorija-proizvoda/laptopovi/",
         "https://www.amazon.com/s?k=pi+zero",
+        "https://es.aliexpress.com/w/wholesale-radxa-zero.html",
         "https://www.mikroprinc.com/sr",
     ],
 )
@@ -56,6 +57,7 @@ def test_search_and_category_urls_are_not_listings(url: str) -> None:
         "https://www.limundo.com/kupovina/Racunari-i-oprema/Memorije/SK-hynix-2x16GB/160950763",
         "https://www.mikroprinc.com/sr/proizvod/raspberrypi-zero-wh",
         "https://olimex.com/Products/RaspberryPi/RPi-ZERO-2W",
+        "https://www.aliexpress.com/item/1005006112345678.html",
         # WordPress serves a product by id on the front page; the query makes it one.
         "https://elektroleum.rs/?p=8753",
     ],
@@ -215,11 +217,29 @@ def test_serbian_stock_phrases_in_visible_text(phrase: str) -> None:
 def test_hidden_out_of_stock_button_does_not_count() -> None:
     """MikroPrinc ships a hidden "Nema na stanju" button on in-stock items."""
     html = (
+        '<meta property="og:type" content="product" />'
         "<h1>Raspberry Pi Zero 2 W</h1><div>Na stanju</div>"
         '<a class="btn" style="display: none;">Nema na stanju</a>'
     )
     assert assess(_page(html)).state == "live"
     assert "Nema na stanju" not in visible_text(html)
+
+
+def test_stock_words_on_a_page_that_is_not_one_item_prove_nothing() -> None:
+    """An AliExpress search page, card titled "In Stock RADXA ZERO 3W ...",
+    was headlined as a confirmed find on the first live run."""
+    html = "<h3>In Stock RADXA ZERO 3W Development Board 4GB</h3><h3>Radxa Zero 3E</h3>"
+    page = _page(html, url="https://shop.example/w/radxa-zero.html")
+    assert assess(page).state == "unknown"
+
+
+def test_stock_words_count_with_the_shops_own_cart_form() -> None:
+    html = (
+        "<h1>Dell Latitude 7280</h1><p>Dodaj u korpu</p>"
+        '<form class="cart" action="/product/dell-latitude-7280/"></form>'
+    )
+    assert assess(_page(html, url="https://polovnilaptopovi.rs/product/dell-latitude-7280/")) \
+        .state == "live"
 
 
 def test_a_page_that_says_nothing_is_unknown_not_live() -> None:
