@@ -76,28 +76,48 @@ def build_summary(
     """A tight Discord-shaped summary of one run."""
     over_ceiling = 0
     new_findings = []
+    unverified: list[Finding] = []
+    dropped: dict[str, int] = {}
     for f in findings:
         if not f.is_new:
             continue
         if assignment.max_price is not None and f.price is not None and f.price > assignment.max_price:
             over_ceiling += 1
             continue
-        new_findings.append(f)
+        # Only a listing whose own page was read and shows it on offer is a
+        # find. `page_state` None means a finding from before pages were
+        # checked, and is no more verified than a blocked one.
+        if f.page_state == "live":
+            new_findings.append(f)
+        elif f.page_state in _DROPPED_AS:
+            dropped[f.page_state] = dropped.get(f.page_state, 0) + 1
+        else:
+            unverified.append(f)
 
     header = (
         f'**track** — "{assignment.text}"\n'
         f"{sources_checked} sources checked · {len(findings)} listings seen · "
-        f"{len(new_findings)} new"
+        f"{len(new_findings)} new and confirmed on offer"
     )
     if over_ceiling:
         header += f" · {over_ceiling} over the {_money(assignment.max_price, None)} ceiling"
     lines = [header]
 
+    if dropped:
+        parts = [f"{n} {_DROPPED_AS[state]}" for state, n in sorted(dropped.items())]
+        lines.append(
+            f"_Not shown — the item's own page says: {', '.join(parts)}._"
+        )
+
     if not new_findings:
         # An empty run has two very different causes and the reader cannot
         # tell them apart from "nothing new": the market was quiet, or the
         # research did not happen. Say which.
-        if scout_failures:
+        if unverified:
+            lines.append(
+                "\nNothing new could be confirmed on offer this run."
+            )
+        elif scout_failures:
             lines.append(
                 f"\nNothing new this run — but {scout_failures} scout(s) failed, "
                 "so this is not evidence the market is quiet."
@@ -106,6 +126,8 @@ def build_summary(
             lines.append("\nNothing new this run.")
     else:
         lines.extend(_body(new_findings))
+
+    lines.extend(_unverified_lines(unverified))
 
     priced_stats = [s for s in (stats or []) if s.cheapest is not None]
     if priced_stats:
@@ -160,6 +182,42 @@ def build_summary(
     return "\n".join(lines)
 
 
+_DROPPED_AS = {
+    "unavailable": "out of stock / sold / order-only",
+    "gone": "no longer exists",
+    "not_listing": "a search or category page, not a listing",
+}
+
+UNVERIFIED_SHOWN = 5
+
+
+def _unverified_lines(unverified: list[Finding]) -> list[str]:
+    """Finds whose page could not be read, kept apart and labelled.
+
+    Not dropped: a site that answers 403 has said nothing about the item, and
+    hiding it would quietly empty the report of exactly the sources that
+    block hardest. Not mixed in either, because nothing here is confirmed.
+    """
+    if not unverified:
+        return []
+    lines = [
+        (
+            f"\nUnverified — {len(unverified)} find(s) whose own page could not be "
+            "checked; may be sold or out of stock:"
+        )
+    ]
+    ranked = sorted(unverified, key=lambda f: (f.score if f.score is not None else -1.0),
+                    reverse=True)
+    for f in ranked[:UNVERIFIED_SHOWN]:
+        why = f" ({f.page_note})" if f.page_note else ""
+        lines.append(f"  ? {f.title} — {_money(f.price, f.currency)} @ {f.source}{why}")
+        if f.url:
+            lines.append(f"    <{f.url}>")
+    if len(ranked) > UNVERIFIED_SHOWN:
+        lines.append(f"  …and {len(ranked) - UNVERIFIED_SHOWN} more.")
+    return lines
+
+
 def _reaper_lines(reaped: ReapOutcome | None) -> list[str]:
     """What stopped being on the board, and what could not be established.
 
@@ -172,9 +230,21 @@ def _reaper_lines(reaped: ReapOutcome | None) -> list[str]:
     lines = [f"\nRe-checked {reaped.checked} older listing(s):"]
     for title in reaped.retired_gone[:3]:
         lines.append(f"  ✗ gone — {title}")
+    for title in reaped.retired_unavailable[:3]:
+        lines.append(f"  ✗ out of stock / sold — {title}")
+    for title in reaped.retired_not_listing[:3]:
+        lines.append(f"  ✗ not a listing — {title}")
     for title in reaped.retired_superseded[:3]:
         lines.append(f"  ✗ superseded — {title}")
-    hidden = reaped.retired - len(reaped.retired_gone[:3]) - len(reaped.retired_superseded[:3])
+    hidden = reaped.retired - sum(
+        len(group[:3])
+        for group in (
+            reaped.retired_gone,
+            reaped.retired_unavailable,
+            reaped.retired_not_listing,
+            reaped.retired_superseded,
+        )
+    )
     if hidden > 0:
         lines.append(f"  …and {hidden} more retired.")
     established = reaped.checked - reaped.blocked - reaped.inconclusive

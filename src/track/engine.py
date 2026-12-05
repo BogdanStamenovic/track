@@ -25,10 +25,10 @@ from __future__ import annotations
 import shutil
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import reaper, scheduler, scouts
+from . import reaper, scheduler, scouts, verify
 from .errors import TrackError
 from .models import Assignment, Finding, SourceStat
 from .report import build_summary, post_summary
@@ -40,6 +40,7 @@ from .scoring import (
     mispricing_score,
     source_stats,
     underpriced_score,
+    url_basis,
 )
 from .store import Store
 
@@ -56,11 +57,17 @@ DEFAULT_SOURCE_LIMIT = 5
 # and well under a slot running several. A morning run being killed at the
 # five-minute mark is how you get a report that never arrives and no error
 # that says why.
+# Reading every fresh finding's own page (verify.py) is bounded by this many
+# seconds for the whole batch, whatever the sites do.
+FRESH_VERIFY_DEADLINE = 60
+
 WORST_CASE_RUN_SECONDS = (
     scouts.DEFAULT_TIMEOUT  # source discovery, when it is due
     + scouts.DEFAULT_TIMEOUT
     * -(-DEFAULT_SOURCE_LIMIT // scouts.DEFAULT_MAX_WORKERS)  # scout waves
-    + scouts.CHECK_TIMEOUT  # the reaper's re-check batch
+    + FRESH_VERIFY_DEADLINE  # reading this run's own finds
+    + reaper.REAP_VERIFY_DEADLINE  # reading older listings' pages
+    + scouts.CHECK_TIMEOUT  # the reaper's model re-check batch
 )
 
 
@@ -259,6 +266,48 @@ def _rearm_wake(
     return None
 
 
+def _verify_fresh(
+    findings: list[scouts.ScoutFinding], index_bases: set[str]
+) -> dict[str, verify.Verdict]:
+    """Page verdicts for this run's finds, keyed by URL.
+
+    A URL already known to have served several listings in one run is a
+    search page by observation, and is not fetched: the page would render
+    whether or not the item the scout meant is still on it.
+    """
+    verdicts: dict[str, verify.Verdict] = {}
+    to_fetch: list[str] = []
+    for raw in findings:
+        if not raw.url or raw.url in verdicts:
+            continue
+        if url_basis(raw.url) in index_bases:
+            verdicts[raw.url] = verify.Verdict(
+                raw.url, "not_listing", "this URL served several listings in one run"
+            )
+        else:
+            to_fetch.append(raw.url)
+    verdicts.update(verify.verify_many(to_fetch, deadline=FRESH_VERIFY_DEADLINE))
+    return verdicts
+
+
+def _with_page_price(
+    raw: scouts.ScoutFinding, verdict: verify.Verdict | None
+) -> scouts.ScoutFinding:
+    """The page's own price over the scout's, when the page is live and says.
+
+    A scout's price is often a snippet from a search result or a category
+    card, days old; the item page is the fact.
+    """
+    if (
+        verdict is None
+        or verdict.state != "live"
+        or verdict.price is None
+        or not verdict.currency
+    ):
+        return raw
+    return replace(raw, price=verdict.price, currency=verdict.currency.upper())
+
+
 @dataclass(frozen=True, slots=True)
 class RunOutcome:
     """What a single research pass did, in the terms an unattended caller needs.
@@ -325,6 +374,18 @@ def run_assignment(
 
     keys = [dedup_key(raw.source, raw.title, raw.url, index_bases) for raw in scouted.findings]
 
+    # Every find is checked against its own page before anything else
+    # happens to it. A scout reads search results, and a search result is a
+    # claim about the past: on the corpus this was measured on, 21% of what
+    # scouts returned was a live item page that could be bought (verify.py).
+    verdicts = _verify_fresh(scouted.findings, index_bases)
+    checked = [_with_page_price(raw, verdicts.get(raw.url or "")) for raw in scouted.findings]
+    dead = {
+        key
+        for key, raw in zip(keys, checked, strict=True)
+        if (v := verdicts.get(raw.url or "")) is not None and v.state in verify.DEAD_STATES
+    }
+
     # Both snapshots are taken before anything is scored and not extended
     # while the run proceeds, so two identical runs cannot disagree because
     # their scouts returned in a different order.
@@ -344,9 +405,12 @@ def run_assignment(
             if f.price is not None
         ]
         + [
+            # Not the finds whose own page says they cannot be bought: a
+            # category page's snippet price or a sold-out shop listing is not
+            # a going rate anyone can pay.
             Comparable(key, raw.title, raw.price, raw.currency)
-            for key, raw in zip(keys, scouted.findings, strict=True)
-            if raw.price is not None
+            for key, raw in zip(keys, checked, strict=True)
+            if raw.price is not None and key not in dead
         ]
     )
     # Kept for the fallback: a listing with no comparable still ranks, on the
@@ -355,7 +419,8 @@ def run_assignment(
     history = store.price_history(assignment.id)
 
     stored: list[Finding] = []
-    for key, raw in zip(keys, scouted.findings, strict=True):
+    for key, raw in zip(keys, checked, strict=True):
+        verdict = verdicts.get(raw.url or "")
         is_new = not store.has_seen(assignment.id, key)
         score: float | None = None
         reference = None
@@ -389,8 +454,17 @@ def run_assignment(
                 listing_posted_at=raw.posted_at,
                 listing_age_days=raw.age_days,
                 product_year=raw.product_year,
+                page_state=verdict.state if verdict else "unknown",
+                page_note=verdict.note if verdict else "no URL to check",
             )
         )
+        if verdict is not None:
+            reaper.apply_verdict(store, assignment.id, stored[-1], verdict.state, verdict.note)
+        else:
+            store.record_check(
+                assignment.id, key, conclusive=False, note="no URL to check",
+                page_state="unknown",
+            )
         store.upsert_source(assignment.id, raw.source, raw.url)
 
     # After the run's own findings are in, not before: a listing this run saw
@@ -414,7 +488,7 @@ def run_assignment(
     refreshed = store.get_assignment(assignment.id) or assignment
     schedule_error = _rearm_wake(store, refreshed, warn=warn)
 
-    stats: list[SourceStat] = source_stats(store.latest_findings(assignment.id))
+    stats: list[SourceStat] = source_stats(store.verified_listings(assignment.id))
     summary = build_summary(
         assignment,
         stored,
@@ -437,6 +511,7 @@ def run_assignment(
         f
         for f in stored
         if f.is_new
+        and f.page_state == "live"
         and not (
             assignment.max_price is not None
             and f.price is not None

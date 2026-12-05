@@ -840,6 +840,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 assignment = _require(store, args.assignment_id)
                 sources = store.list_sources(assignment.id)
                 best = store.best_findings(assignment.id, args.limit)
+                unverified = store.unverified_findings(assignment.id)
                 retired = store.retired_listings(assignment.id)
                 if args.json:
                     print(
@@ -848,6 +849,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 "assignment": asdict(assignment),
                                 "sources": [asdict(s) for s in sources],
                                 "best": [asdict(f) for f in best],
+                                "unverified": [asdict(f) for f in unverified],
                                 "retired": [asdict(s) for s in retired],
                                 "total_cost_usd": store.total_cost(assignment.id),
                             },
@@ -867,7 +869,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"sources ({len(sources)}):")
                 for s in sources:
                     print(f"  - {s.name} (seen {s.times_seen}x) {s.url or ''}".rstrip())
-                print(f"best finds ({len(best)}):")
+                print(f"best finds ({len(best)}), confirmed on offer by their own page:")
                 for f in best:
                     score = f"{f.score:.2f}" if f.score is not None else "?"
                     basis = f" {f.score_basis}" if f.score_basis else ""
@@ -885,6 +887,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     provenance = _provenance(f, store.listing_status(assignment.id, f.dedup_key))
                     if provenance:
                         print(f"      {provenance}")
+                if unverified:
+                    # Not confirmed on offer: the page refused us, did not
+                    # say, or was never checked. Listed, never ranked.
+                    print(f"unverified ({len(unverified)}), not confirmed on offer:")
+                    for f in unverified[:args.limit]:
+                        status = store.listing_status(assignment.id, f.dedup_key)
+                        why = (status.last_check_note if status else None) or "never checked"
+                        print(
+                            f"  ? {f.title} — {_money(f.price, f.currency)} @ {f.source} "
+                            f"{f.url or ''}".rstrip()
+                        )
+                        print(f"      {why}")
                 if retired:
                     print(f"retired ({len(retired)}):")
                     for status in retired[:args.limit]:

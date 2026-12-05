@@ -12,7 +12,8 @@ from track.store import Store
 
 def _add(store: Store, aid: str, run_id: int, key: str, price: float | None,
          score: float | None = 0.5, source: str = "eBay", is_new: bool = True) -> None:
-    store.add_finding(aid, run_id, source, f"t-{key}", price, "USD", None, key, score, is_new)
+    store.add_finding(aid, run_id, source, f"t-{key}", price, "USD", None, key, score, is_new,
+                      page_state="live")
 
 
 @pytest.fixture

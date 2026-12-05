@@ -124,7 +124,7 @@ class ListingCheck:
     """
 
     url: str
-    state: str  # "live" | "gone" | "blocked" | "unknown"
+    state: str  # one of verify.STATES
     price: float | None = None
     note: str | None = None
 
@@ -269,9 +269,14 @@ contact anyone.
 {block_policy}
 
 For each URL answer with exactly one `state`:
-  "live"    - the listing page loaded and the item is still on offer
-  "gone"    - the page loaded and says the item is sold, reserved, expired,
-              removed, or the URL returns 404 / "no such advert"
+  "live"    - the listing page loaded, it is ONE item (not a search or
+              category page), and it can be bought now
+  "unavailable" - the item page loaded but it cannot be bought now: out of
+              stock, "nema na stanju", "u nabavci" (being procured),
+              pre-order, back-order, order-only with a lead time, reserved
+  "gone"    - the page loaded and says the item is sold, expired, removed,
+              or the URL returns 404 / "no such advert"
+  "not_listing" - the URL is a search, category or catalogue page
   "blocked" - the SITE refused you: 403, an anti-bot wall, a login gate, a
               captcha, a paywall. This says nothing about the listing.
   "unknown" - anything else: a timeout, a network error, or a page you could
@@ -288,7 +293,7 @@ Budget: at most {budget} tool calls, then answer with what you have; anything
 you did not reach is "unknown". Respond with ONLY a JSON array, no prose, no
 markdown fences:
 
-[{{"url": "<the url, copied exactly>", "state": "<live|gone|blocked|unknown>", "price": <number or null>, "note": "<what the page actually said, one short phrase>"}}]"""
+[{{"url": "<the url, copied exactly>", "state": "<live|unavailable|gone|not_listing|blocked|unknown>", "price": <number or null>, "note": "<what the page actually said, one short phrase>"}}]"""
 
 
 def check_listings(
@@ -323,7 +328,7 @@ def check_listings(
         if url not in wanted:
             continue  # a scout that invented a URL does not get to retire one
         state = (_text(item.get("state"), limit=20) or "").lower()
-        if state not in {"live", "gone", "blocked", "unknown"}:
+        if state not in {"live", "unavailable", "gone", "not_listing", "blocked", "unknown"}:
             state = "unknown"
         try:
             price = float(item["price"]) if item.get("price") is not None else None

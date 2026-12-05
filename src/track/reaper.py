@@ -24,7 +24,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from . import scouts
+from . import scouts, verify
 from .errors import ScoutError
 from .models import Finding
 from .scoring import Market, tokenize
@@ -48,6 +48,15 @@ from .store import Store
 # assignment is swept in under four days -- and listings the run itself saw
 # are alive without being checked at all, so in practice it is faster.
 MAX_CHECKS_PER_RUN = 6
+
+# Listings re-checked per run by reading their pages directly (verify.py).
+# That costs no model usage, so the limit is wall clock: eight fetches in
+# parallel against a 20s timeout each, under REAP_VERIFY_DEADLINE. Thirty
+# sweeps a 500-listing back catalogue in under three weeks of daily runs
+# where six took three months. Only what the page check cannot settle goes
+# on to the model scout above, still capped at MAX_CHECKS_PER_RUN.
+MAX_PAGE_CHECKS_PER_RUN = 30
+REAP_VERIFY_DEADLINE = 45
 
 # Inconclusive checks before a listing is retired as gone. Three, because a
 # single unreachable fetch is routine and two consecutive ones are still
@@ -94,13 +103,20 @@ class ReapOutcome:
     checked: int = 0
     retired_gone: list[str] = field(default_factory=list)
     retired_superseded: list[str] = field(default_factory=list)
+    retired_unavailable: list[str] = field(default_factory=list)  # out of stock, sold, order-only
+    retired_not_listing: list[str] = field(default_factory=list)  # category/search pages
     blocked: int = 0  # checks a site refused; evidence about the site, not the listing
     inconclusive: int = 0  # checks that established nothing and did not count as a block
     cost_usd: float = 0.0
 
     @property
     def retired(self) -> int:
-        return len(self.retired_gone) + len(self.retired_superseded)
+        return (
+            len(self.retired_gone)
+            + len(self.retired_superseded)
+            + len(self.retired_unavailable)
+            + len(self.retired_not_listing)
+        )
 
 
 def _symmetric_similarity(market: Market, a: str, b: str) -> float:
@@ -148,6 +164,50 @@ def find_superseded(
     return pairs
 
 
+def apply_verdict(
+    store: Store, assignment_id: str, finding: Finding, state: str, note: str | None
+) -> str:
+    """Record what a listing's page said, retiring it when it is dead.
+
+    Returns how it landed: "live", one of verify.DEAD_STATES when it was
+    retired for that reason, "gone" when repeated inconclusive checks retired
+    it, "blocked", or "inconclusive". Shared by the run's own findings and the
+    reaper's re-checks, so a verdict means the same thing whoever asked.
+    """
+    if state == "live":
+        store.record_check(
+            assignment_id, finding.dedup_key, conclusive=True, note=note, page_state="live"
+        )
+        return "live"
+    if state in verify.DEAD_STATES:
+        store.retire(
+            assignment_id,
+            finding.dedup_key,
+            reason=state,
+            note=note or "the listing page says it is no longer on offer",
+        )
+        return state
+    if state == "blocked":
+        store.record_block(
+            assignment_id,
+            finding.dedup_key,
+            f"could not check: {note or 'the site refused the request'}",
+        )
+        return "blocked"
+    failures = store.record_check(
+        assignment_id, finding.dedup_key, conclusive=False, note=note, page_state="unknown"
+    )
+    if failures >= FAILURES_BEFORE_RETIRING:
+        store.retire(
+            assignment_id,
+            finding.dedup_key,
+            reason="gone",
+            note=f"unreachable on {failures} separate checks, never confirmed sold",
+        )
+        return "gone"
+    return "inconclusive"
+
+
 def reap(
     store: Store,
     assignment_id: str,
@@ -155,18 +215,26 @@ def reap(
     *,
     seen_keys: set[str],
     check: Callable[[list[str]], tuple[list[scouts.ListingCheck], float]] | None = None,
+    page_check: Callable[[list[str]], dict[str, verify.Verdict]] | None = None,
     warn: Callable[[str], None] = lambda _m: None,
 ) -> ReapOutcome:
     """Re-check what this run did not see, and retire what has gone or been beaten.
 
-    `check` resolves at call time rather than as a default argument value, so
+    Pages are read directly first (`page_check`, free). Only listings whose
+    page did not settle the question go on to the model scout (`check`),
+    which costs usage and is capped accordingly.
+
+    Both resolve at call time rather than as default argument values, so
     that replacing `scouts.check_listings` actually replaces it. Binding it in
     the signature gave the test suite a real `claude -p` per engine test while
     appearing to be stubbed.
     """
     check = check or scouts.check_listings
+    page_check = page_check or (
+        lambda urls: verify.verify_many(urls, deadline=REAP_VERIFY_DEADLINE)
+    )
     due = store.listings_due_for_check(
-        assignment_id, exclude=seen_keys, limit=MAX_CHECKS_PER_RUN
+        assignment_id, exclude=seen_keys, limit=MAX_PAGE_CHECKS_PER_RUN
     )
     # One listing per URL. The store already refuses to hand over listings
     # that only have a search-page URL, so anything left sharing one would be
@@ -176,65 +244,54 @@ def reap(
         if finding.url and finding.url not in by_url:
             by_url[finding.url] = finding
 
-    gone: list[str] = []
+    outcome: dict[str, list[str]] = {
+        "gone": [], "unavailable": [], "not_listing": [],
+    }
     blocked = 0
     inconclusive = 0
     cost = 0.0
     if by_url:
-        try:
-            results, cost = check(list(by_url))
-        except ScoutError as exc:
-            # The whole batch failing says nothing about any listing in it.
-            warn(f"listing re-check failed: {exc}")
-            results = []
+        verdicts = page_check(list(by_url))
+        settled: dict[str, tuple[str, str | None]] = {}  # url -> (state, note)
+        undecided: list[str] = []
+        for url in by_url:
+            v = verdicts.get(url)
+            if v is None or v.state == "unknown":
+                undecided.append(url)
+            else:
+                settled[url] = (v.state, v.note)
+        # The model scout is the fallback for pages that loaded but did not
+        # say. Never for a block: a 403 to us is a real stop, and asking a
+        # different fetcher to get past it is the thing BLOCK_POLICY forbids.
+        asked = undecided[:MAX_CHECKS_PER_RUN]
+        if asked:
+            try:
+                results, cost = check(asked)
+            except ScoutError as exc:
+                # The whole batch failing says nothing about any listing in it.
+                warn(f"listing re-check failed: {exc}")
+                results = []
+            for result in results:
+                if result.url in asked and result.state in verify.STATES:
+                    settled[result.url] = (result.state, result.note)
         # A URL nothing came back for is unknown, never gone. Silence is the
         # commonest way a batch check goes wrong -- a scout that ran out of
         # budget halfway, or answered about four of twelve -- and it must not
         # read as evidence that eight listings sold. Filled in here rather
         # than in the scout so the guarantee holds whoever does the checking.
-        answered = {r.url for r in results if r.url in by_url}
-        results = list(results) + [
-            scouts.ListingCheck(url=url, state="unknown", note="no answer came back for this URL")
-            for url in by_url
-            if url not in answered
-        ]
-        for result in results:
-            checked = by_url.get(result.url)
-            if checked is None:
-                continue
-            finding = checked
-            if result.state == "live":
-                store.record_check(
-                    assignment_id, finding.dedup_key, conclusive=True, note=result.note
-                )
-            elif result.state == "gone":
-                store.retire(
-                    assignment_id,
-                    finding.dedup_key,
-                    reason="gone",
-                    note=result.note or "the listing page says it is no longer on offer",
-                )
-                gone.append(finding.title)
-            elif result.state == "blocked":
+        for url in by_url:
+            if url not in settled:
+                fallback = verdicts[url].note if url in verdicts else None
+                settled[url] = ("unknown", fallback or "no answer came back for this URL")
+        for url, (state, note) in settled.items():
+            finding = by_url[url]
+            landed = apply_verdict(store, assignment_id, finding, state, note)
+            if landed in outcome:
+                outcome[landed].append(finding.title)
+            elif landed == "blocked":
                 blocked += 1
-                store.record_block(
-                    assignment_id,
-                    finding.dedup_key,
-                    f"could not check: {result.note or 'the site refused the request'}",
-                )
-            else:
+            elif landed == "inconclusive":
                 inconclusive += 1
-                failures = store.record_check(
-                    assignment_id, finding.dedup_key, conclusive=False, note=result.note
-                )
-                if failures >= FAILURES_BEFORE_RETIRING:
-                    store.retire(
-                        assignment_id,
-                        finding.dedup_key,
-                        reason="gone",
-                        note=f"unreachable on {failures} separate checks, never confirmed sold",
-                    )
-                    gone.append(finding.title)
 
     superseded: list[str] = []
     for loser, winner in find_superseded(market, store.live_listings(assignment_id)):
@@ -249,8 +306,10 @@ def reap(
 
     return ReapOutcome(
         checked=len(by_url),
-        retired_gone=gone,
+        retired_gone=outcome["gone"],
         retired_superseded=superseded,
+        retired_unavailable=outcome["unavailable"],
+        retired_not_listing=outcome["not_listing"],
         blocked=blocked,
         inconclusive=inconclusive,
         cost_usd=cost,

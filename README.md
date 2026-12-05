@@ -336,11 +336,43 @@ run's listing differently from every other run's.
 as counters, because a counter can drift out of step with the rows it claims
 to summarise and a query cannot.
 
-**The reaper.** After every research cycle, one more scout re-checks
-listings the run did *not* see — a listing a scout just found is alive by
-definition — and retires what has gone. It works through the back catalogue
-least-recently-checked first, six at a time, so a run's cost does not scale
-with the size of its history.
+**Every find is checked against its own page** (`verify.py`) before it is
+scored or reported. A scout reads search results, and a search result is a
+claim about the past. On the 690 distinct URLs track had stored as listings
+by 2026-12-05, labelled blind by two independent readers, only **21% (88 of
+420 with a knowable answer)** were a live item page anyone could buy from:
+175 KupujemProdajem ads answered 410, 47 URLs were monitor.rs category pages,
+45 of 54 konovo.rs product pages declared OutOfStock, and the first six finds
+of a new Pi Zero assignment were an archived Limundo auction, two category
+pages, a product that redirects to the shop's homepage, a back-order and an
+out-of-stock. The check is a plain HTTP GET with an honest User-Agent and a
+reading of the page's own markup — no model, so it is free to run on every
+find:
+
+| verdict | from | reported as |
+| --- | --- | --- |
+| `live` | schema.org `InStock` on the page's main product; a classified ad that serves its single product; a Limundo auction not sold; visible "na stanju"/"dodaj u korpu" | a find |
+| `unavailable` | `OutOfStock`, `SoldOut`, `PreOrder`, `BackOrder`; WooCommerce's stock line; visible "nema na stanju", "nema na zalihama", "u nabavci", "po porudžbini", "prodato", "rezervisano" | retired, counted in the summary |
+| `gone` | 404/410; a redirect to the front page or up to the category; "oglas nije pronađen", "više nije u ponudi"; KP's empty ad shell | retired, counted |
+| `not_listing` | search/category URL shapes; a page listing 3+ products that are its children | retired, counted |
+| `blocked` | 401/403/429/451, a bot check | **unverified**: listed apart, never ranked, never retired |
+| `unknown` | fetch failed, or the page said nothing | **unverified**, same |
+
+Measured on that corpus by replaying the saved pages: **precision 97.7%
+(86 of 88 reported live are live), recall 97.7%, and 330 of 332 (99.4%)
+known-dead or non-listing URLs come out not-live.** Visible text means
+visible: MikroPrinc renders a hidden "Nema na stanju" button on in-stock
+items, and the parser skips `display:none` subtrees for that reason. When a
+live page states a price, it replaces the scout's snippet price. A find whose
+page says it cannot be bought is still stored, with its verdict, so the
+history stays; it just never reaches the report, the best finds, or the
+reference prices of the others.
+
+**The reaper.** After every research cycle the reaper re-checks listings the
+run did *not* see, by the same page check, thirty a run, least recently
+checked first. Only pages that loaded but said nothing go on to a model
+scout, six at a time — never a blocked one, since asking a different fetcher
+to get past a 403 is exactly what the block policy forbids.
 
 Six is measured, not chosen. A batch of six real listing URLs took **20s and
 $0.216** and resolved all six off the pages themselves ("Odmah dostupno",
@@ -360,15 +392,15 @@ later run is silently un-retired with its failure count reset.
 **A failed fetch is not proof a listing is dead.** Timeouts, rate limits and
 anti-bot walls are the normal weather of reading third-party marketplaces,
 and treating one as a death certificate would quietly empty the database of
-exactly the sources that block hardest. So the check answers one of four
-states and they are handled differently:
+exactly the sources that block hardest. So the states above are handled
+differently:
 
-| state | meaning | what happens |
-| --- | --- | --- |
-| `live` | the page loaded and it is still on offer | failure count reset |
-| `gone` | the page says sold/expired/removed, or 404 | retired immediately, `reason='gone'` |
-| `blocked` | the **site** refused: 403, captcha, login gate | recorded, **never counted** — a 403 is evidence about the site and none about the listing |
-| `unknown` | timeout, network error, unreadable page | counts; retired only after `FAILURES_BEFORE_RETIRING` separate checks |
+| state | what happens |
+| --- | --- |
+| `live` | failure count reset, eligible for best finds |
+| `unavailable`, `gone`, `not_listing` | retired immediately with that reason |
+| `blocked` | recorded, **never counted** — a 403 is evidence about the site and none about the listing |
+| `unknown` | counts; retired as `gone` only after `FAILURES_BEFORE_RETIRING` separate checks |
 
 A URL nothing came back for is `unknown`, never `gone` — silence is the
 commonest way a batch check goes wrong, and eight unanswered URLs must not
@@ -619,10 +651,22 @@ from deploying it that way, rather than assumptions:
   $0.10–$0.45 per run in testing, five scouts wide, and `track show` reports
   the running total per assignment. Treat it as a measure of how much work a
   run did.
-- **Retirement is only as good as one scout's reading of a page.** A listing
-  that is quietly reserved rather than marked sold reads as live, and a page
-  that renders its status in JavaScript may read as either. The four states
-  are what a read-only fetch can honestly distinguish, not ground truth.
+- **The page check reads markup, not JavaScript.** A page that renders its
+  stock state client-side reads as `unknown` (two live KupujemProdajem ads in
+  the corpus did), and a listing that is quietly reserved without saying so
+  reads as live. On the 2026-12-05 corpus it got 2 of 88 truly live pages
+  wrong (unverified, not dropped) and passed 2 of 332 dead ones as live
+  (itcreations.com pages declaring `InStock` while showing "ETA 3-4 days").
+  The labels it was measured against are themselves two Sonnet readers'
+  judgement of the page text; 49 pages they could not call are left out of
+  the score rather than guessed.
+- **Sites that refuse an honest request stay unverified.** eBay, ePonuda,
+  TME, etb-tech, Newegg and picclick answered 403 to every page in the
+  corpus (185 URLs). Their finds are listed under "Unverified" and never
+  reach the best finds; there is no plan to get past the wall.
+- **The rules are site-aware for the Serbian market** (KupujemProdajem, Halo
+  Oglasi, Limundo, WooCommerce shops, Serbian stock phrases). A shop in a
+  market with other phrasing falls back to schema.org data, then to `unknown`.
 - **The `wake` integration is one file.** `scheduler.py` is the only place
   that knows wake's CLI shape; if that contract changes, nothing else does.
 - **The advisor picks an hour, not a cadence.** It answers one question —
@@ -705,12 +749,12 @@ from deploying it that way, rather than assumptions:
   nothing filters on it: track will happily report a 32GB kit for a 16GB
   assignment if a scout thought it was relevant.
 - No alerting threshold — every run posts, even a quiet one.
-- Nothing re-checks a listing whose only URL is a search or category page,
-  which is 39 of 137 listings on one assignment and 9 of 42 on the other. That page renders
-  fine whether or not the item is still on it, so a "live" answer would mean
-  nothing and a "gone" answer would retire everything behind that URL at
-  once. Those listings can be retired as superseded, never as gone. The same
-  applies to a find that came back with no URL at all.
+- A find whose only URL is a search or category page is never reported: it
+  is retired as `not_listing` the run it arrives. track does not go looking
+  for the item's own page behind it. A find with no URL at all is kept as
+  unverified.
+- The web view shows the retirement reasons but not yet the
+  unverified/verified split that `track show` and the Discord summary make.
 - Supersession almost never fires on the data measured so far, by design —
   see the table above. If the intent is "hide anything worse than the best
   find", that is a ranking question and the score already answers it.

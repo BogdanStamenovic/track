@@ -53,3 +53,22 @@ def no_subprocesses(monkeypatch, request):
         )
 
     monkeypatch.setattr(subprocess, "run", forbidden)
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch, request):
+    """No test may fetch a real page. Same reason as `no_subprocesses`.
+
+    Every run now reads each finding's own page (verify.py), so an engine
+    test that forgot to fake it would go to the internet and pass or fail on
+    whatever a shop's server said that day.
+    """
+    if "network" in request.keywords:
+        return
+
+    def forbidden(url: str, **kwargs: object) -> None:
+        raise AssertionError(
+            f"a test tried to fetch {url}. Pass a fetcher, or fake verify.verify_many."
+        )
+
+    monkeypatch.setattr("track.verify.fetch", forbidden)

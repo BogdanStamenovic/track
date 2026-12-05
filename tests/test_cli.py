@@ -583,7 +583,7 @@ def test_show_explains_why_a_find_was_recommended(capsys, db: Path) -> None:
             assignment_id, run_id, "KP", "ThinkPad T490", 230.0, "EUR", "https://kp/1",
             "k1", 0.82, True, reference_price=300.0, reference_n=4, score_basis="mispricing",
             rationale="Cheapest T490 with 512GB; three others sit at 280-300 EUR.",
-            condition="used", product_year=2019,
+            condition="used", product_year=2019, page_state="live",
         )
     capsys.readouterr()
 

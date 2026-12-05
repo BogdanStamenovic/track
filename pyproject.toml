@@ -43,7 +43,10 @@ track = "track.cli:main"
 packages = ["src/track"]
 
 [tool.pytest.ini_options]
-markers = ["subprocess: drives the subprocess boundary on purpose"]
+markers = [
+  "subprocess: drives the subprocess boundary on purpose",
+  "network: fetches real pages on purpose",
+]
 testpaths = ["tests"]
 
 [tool.ruff]

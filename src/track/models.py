@@ -81,6 +81,11 @@ class Finding:
     listing_posted_at: str | None = None
     listing_age_days: float | None = None
     product_year: int | None = None
+    # What the listing's own page said when this sighting was made: one of
+    # verify.STATES, or None when it was not checked. Only "live" may be
+    # reported as on offer.
+    page_state: str | None = None
+    page_note: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,9 +111,11 @@ class ListingStatus:
     # outcome of a check on a live listing is a field that will be read wrong.
     last_check_note: str | None = None
     retired_at: str | None = None
-    retired_reason: str | None = None  # "gone" | "superseded"
+    # "gone" | "unavailable" | "not_listing" | "superseded"
+    retired_reason: str | None = None
     retired_note: str | None = None  # why it was retired, set only when it was
     superseded_by: str | None = None  # dedup_key of the listing that beat it
+    page_state: str | None = None  # what its page last said; see verify.STATES
 
 
 @dataclass(frozen=True, slots=True)

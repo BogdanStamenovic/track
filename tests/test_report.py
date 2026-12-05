@@ -28,6 +28,8 @@ def _finding(
     is_new: bool = True,
     url: str | None = "https://ebay.com/itm/1",
     source: str = "eBay",
+    page_state: str | None = "live",
+    page_note: str | None = None,
 ) -> Finding:
     return Finding(
         id=1,
@@ -42,6 +44,8 @@ def _finding(
         score=score,
         is_new=is_new,
         found_at="2026-09-03T00:00:00+00:00",
+        page_state=page_state,
+        page_note=page_note,
     )
 
 
@@ -119,6 +123,7 @@ def _priced(n: int, base: float = 100.0, currency: str = "EUR", offset: int = 0)
             score=0.5,
             is_new=True,
             found_at="2026-09-03T00:00:00+00:00",
+            page_state="live",
         )
         for i in range(n)
     ]
@@ -421,3 +426,43 @@ def test_checks_that_established_nothing_are_not_reported_as_still_on_offer() ->
 def test_nothing_re_checked_adds_no_noise() -> None:
     summary = build_summary(_assignment(), [_finding()], 3, reaped=ReapOutcome())
     assert "Re-checked" not in summary
+
+
+# -- what the item's own page said -----------------------------------------
+
+
+def test_only_finds_confirmed_on_their_own_page_are_headlined() -> None:
+    live = _finding("Pi Zero 2 W @ KP", page_state="live")
+    blocked = _finding("Pi Zero 2 W @ eBay", page_state="blocked", page_note="HTTP 403")
+    summary = build_summary(_assignment(), [live, blocked], 2)
+
+    head, _, tail = summary.partition("Unverified")
+    assert "Pi Zero 2 W @ KP" in head
+    assert "Pi Zero 2 W @ eBay" not in head
+    assert "Pi Zero 2 W @ eBay" in tail and "HTTP 403" in tail
+    assert "1 new and confirmed on offer" in summary
+
+
+def test_finds_whose_page_says_they_cannot_be_bought_are_counted_not_listed() -> None:
+    findings = [
+        _finding("MikroPrinc Zero WH", page_state="gone"),
+        _finding("Olimex Zero 2W", page_state="unavailable"),
+        _finding("Elektroleum Zero 2W", page_state="unavailable"),
+        _finding("TME catalogue", page_state="not_listing"),
+    ]
+    summary = build_summary(_assignment(), findings, 4)
+
+    for f in findings:
+        assert f.title not in summary
+    assert "2 out of stock / sold / order-only" in summary
+    assert "1 no longer exists" in summary
+    assert "1 a search or category page" in summary
+    assert "0 new and confirmed on offer" in summary
+
+
+def test_an_unchecked_find_is_unverified_not_live() -> None:
+    """A sighting from before pages were read proves no more than a 403 does."""
+    summary = build_summary(_assignment(), [_finding("old", page_state=None)], 1)
+
+    assert "Unverified" in summary
+    assert "Nothing new could be confirmed on offer" in summary

@@ -17,6 +17,7 @@ from track.engine import (
 from track.errors import ScoutError
 from track.scouts import ListingCheck, ScoutFinding, ScoutResult
 from track.store import Store
+from track.verify import Verdict
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +29,14 @@ def no_posting(monkeypatch):
     # about it hand `reap` a fake checker; the rest get one that answers
     # nothing, which is the honest default -- an unanswered check is unknown.
     monkeypatch.setattr("track.reaper.scouts.check_listings", lambda urls, **k: ([], 0.0))
+    # Every page reads as an in-stock item unless a test says otherwise, so
+    # the tests about scoring and scheduling keep testing that.
+    monkeypatch.setattr("track.engine.verify.verify_many", _all_live)
+    monkeypatch.setattr("track.reaper.verify.verify_many", _all_live)
+
+
+def _all_live(urls, **_kwargs):
+    return {u: Verdict(u, "live", "in stock") for u in urls}
 
 
 def _unexpected(what: str):
@@ -648,6 +657,11 @@ def test_a_run_re_checks_listings_it_did_not_see(store: Store, monkeypatch) -> N
     store.upsert_source(a.id, "KP")
     _fake_scouts(monkeypatch, [_sf("ThinkPad T490", 300.0, url="https://kp/1")])
     run_assignment(store, a)
+    # The page check cannot tell, so the model scout is asked.
+    monkeypatch.setattr(
+        "track.reaper.verify.verify_many",
+        lambda urls, **k: {u: Verdict(u, "unknown", "page said nothing") for u in urls},
+    )
 
     checked: list[list[str]] = []
     monkeypatch.setattr(
@@ -667,6 +681,11 @@ def test_the_reapers_scout_is_counted_in_the_runs_usage(store: Store, monkeypatc
     store.upsert_source(a.id, "KP")
     _fake_scouts(monkeypatch, [_sf("ThinkPad T490", 300.0, url="https://kp/1")])
     run_assignment(store, a)
+    # The page check cannot tell, so the model scout is asked.
+    monkeypatch.setattr(
+        "track.reaper.verify.verify_many",
+        lambda urls, **k: {u: Verdict(u, "unknown", "page said nothing") for u in urls},
+    )
 
     monkeypatch.setattr(
         "track.reaper.scouts.check_listings", lambda urls, **k: ([], 0.07)
@@ -815,3 +834,116 @@ def test_the_running_interpreter_s_sibling_wins_among_equals(
     monkeypatch.setattr(engine.shutil, "which", lambda _name: str(stale / "track"))
 
     assert engine.track_binary() == str(venv / "track")
+
+
+# -- every find is checked against its own page ----------------------------
+
+
+def _pages(monkeypatch, verdicts: dict[str, tuple[str, str]], *, price=None, currency=None):
+    """Fake page reads for this run's finds; `price` only on live ones."""
+    asked: list[list[str]] = []
+
+    def fake(urls, **_k):
+        asked.append(list(urls))
+        out = {}
+        for u in urls:
+            state, note = verdicts.get(u, ("live", "in stock"))
+            live = state == "live"
+            out[u] = Verdict(u, state, note, price if live else None, currency if live else None)
+        return out
+
+    monkeypatch.setattr("track.engine.verify.verify_many", fake)
+    return asked
+
+
+def test_finds_whose_page_says_they_cannot_be_bought_are_retired_not_reported(
+    store: Store, monkeypatch
+) -> None:
+    """The six SBC finds of 2026-12-05, none of which could be bought."""
+    a = store.add_assignment("a Pi Zero", 3600)
+    store.upsert_source(a.id, "shops")
+    _fake_scouts(monkeypatch, [
+        _sf("Zero 2 W Elektroleum", 4000.0, url="https://elektroleum.rs/?p=8753"),
+        _sf("Zero WH MikroPrinc", 3000.0, url="https://mikroprinc.com/sr/proizvod/zero-wh"),
+        _sf("Zero 2 W TME", None, url="https://tme.eu/rs/katalog/pi"),
+        _sf("Zero 2 W Olimex", 18.0, url="https://olimex.com/RPi-ZERO-2W"),
+    ])
+    _pages(monkeypatch, {
+        "https://elektroleum.rs/?p=8753": ("unavailable", "back-order"),
+        "https://mikroprinc.com/sr/proizvod/zero-wh": ("gone", "redirects to the front page"),
+        "https://tme.eu/rs/katalog/pi": ("not_listing", "the URL is a katalog page"),
+        "https://olimex.com/RPi-ZERO-2W": ("unavailable", "out of stock"),
+    })
+
+    outcome = run_assignment(store, a)
+
+    assert outcome.usable == 0
+    for title in ("Elektroleum", "MikroPrinc", "TME", "Olimex"):
+        assert title not in outcome.summary
+    assert "0 new and confirmed on offer" in outcome.summary
+    assert store.best_findings(a.id) == []
+    assert store.live_listings(a.id) == []
+    reasons = sorted(s.retired_reason for s in store.retired_listings(a.id))
+    assert reasons == ["gone", "not_listing", "unavailable", "unavailable"]
+    # History is kept: the sightings are stored, with what their page said.
+    assert sorted(f.page_state for f in store.latest_findings(a.id)) == reasons
+
+
+def test_a_blocked_find_is_kept_as_unverified(store: Store, monkeypatch) -> None:
+    a = store.add_assignment("a Pi Zero", 3600)
+    store.upsert_source(a.id, "eBay")
+    _fake_scouts(monkeypatch, [_sf("Zero 2 W", 20.0, url="https://ebay.com/itm/1")])
+    _pages(monkeypatch, {"https://ebay.com/itm/1": ("blocked", "HTTP 403")})
+
+    outcome = run_assignment(store, a)
+
+    assert outcome.usable == 0
+    assert store.best_findings(a.id) == []
+    assert [f.title for f in store.unverified_findings(a.id)] == ["Zero 2 W"]
+    assert store.retired_listings(a.id) == []
+    assert "Unverified" in outcome.summary and "HTTP 403" in outcome.summary
+
+
+def test_a_live_page_price_replaces_the_scouts_snippet(store: Store, monkeypatch) -> None:
+    a = store.add_assignment("a laptop", 3600)
+    store.upsert_source(a.id, "KP")
+    _fake_scouts(monkeypatch, [_sf("ThinkPad", 300.0, url="https://kp/oglas/1")])
+    _pages(monkeypatch, {}, price=32000.0, currency="rsd")
+
+    outcome = run_assignment(store, a)
+
+    [found] = outcome.findings
+    assert (found.price, found.currency, found.page_state) == (32000.0, "RSD", "live")
+    assert outcome.usable == 1
+    assert [f.title for f in store.best_findings(a.id)] == ["ThinkPad"]
+
+
+def test_a_dead_find_does_not_set_the_going_rate(store: Store, monkeypatch) -> None:
+    """A category page's snippet price is not a price anyone can pay."""
+    a = store.add_assignment("a laptop", 3600)
+    store.upsert_source(a.id, "KP")
+    _fake_scouts(monkeypatch, [
+        _sf("ThinkPad T490 16GB", 100.0, url="https://kp/category"),
+        _sf("ThinkPad T490 16GB 512GB", 300.0, url="https://kp/oglas/2"),
+    ])
+    _pages(monkeypatch, {"https://kp/category": ("not_listing", "category page")})
+
+    outcome = run_assignment(store, a)
+
+    live = [f for f in outcome.findings if f.page_state == "live"]
+    assert len(live) == 1 and live[0].reference_price is None
+
+
+def test_a_url_known_to_be_a_search_page_is_not_fetched(store: Store, monkeypatch) -> None:
+    a = store.add_assignment("a laptop", 3600)
+    store.upsert_source(a.id, "KP")
+    _fake_scouts(monkeypatch, [
+        _sf("ThinkPad A", 300.0, url="https://kp/search?q=x"),
+        _sf("ThinkPad B", 310.0, url="https://kp/search?q=x"),
+    ])
+    asked = _pages(monkeypatch, {})
+
+    outcome = run_assignment(store, a)
+
+    assert all("kp/search" not in u for batch in asked for u in batch)
+    assert {f.page_state for f in outcome.findings} == {"not_listing"}

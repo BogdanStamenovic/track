@@ -9,12 +9,14 @@ from track.models import Finding
 from track.reaper import (
     FAILURES_BEFORE_RETIRING,
     MAX_CHECKS_PER_RUN,
+    MAX_PAGE_CHECKS_PER_RUN,
     find_superseded,
     reap,
 )
 from track.scoring import Comparable, Market, dedup_key
 from track.scouts import ListingCheck
 from track.store import Store
+from track.verify import Verdict
 
 
 def _checker(*results: ListingCheck):
@@ -176,21 +178,81 @@ def test_a_listing_this_run_saw_is_not_re_checked(store: Store, assignment) -> N
 
 
 def test_checks_are_capped_and_work_through_the_backlog(store: Store, assignment) -> None:
-    for i in range(MAX_CHECKS_PER_RUN + 5):
+    for i in range(MAX_PAGE_CHECKS_PER_RUN + 5):
         _add(store, assignment.id, f"ThinkPad T{i}", 300.0, f"https://kp/{i}")
     asked: list[list[str]] = []
 
-    def spy(urls, **kwargs):
-        asked.append(urls)
-        return [ListingCheck(u, "live") for u in urls], 0.0
+    def pages(urls, **kwargs):
+        asked.append(list(urls))
+        return {u: Verdict(u, "live", "in stock") for u in urls}
 
-    reap(store, assignment.id, EMPTY_MARKET, seen_keys=set(), check=spy)
-    reap(store, assignment.id, EMPTY_MARKET, seen_keys=set(), check=spy)
+    reap(store, assignment.id, EMPTY_MARKET, seen_keys=set(), page_check=pages)
+    reap(store, assignment.id, EMPTY_MARKET, seen_keys=set(), page_check=pages)
 
-    assert len(asked[0]) == MAX_CHECKS_PER_RUN
+    assert len(asked[0]) == MAX_PAGE_CHECKS_PER_RUN
     # Least recently checked first, so the second pass reaches what the first
-    # could not rather than re-checking the same twelve forever.
+    # could not rather than re-checking the same thirty forever.
     assert set(asked[1]) - set(asked[0])
+
+
+def test_only_pages_that_did_not_say_go_to_the_model_scout(store: Store, assignment) -> None:
+    """The model costs usage; a page that answered needs no second opinion."""
+    for i in range(MAX_CHECKS_PER_RUN + 4):
+        _add(store, assignment.id, f"ThinkPad U{i}", 300.0, f"https://kp/u{i}")
+    _add(store, assignment.id, "ThinkPad L", 300.0, "https://kp/live")
+    _add(store, assignment.id, "ThinkPad B", 300.0, "https://kp/blocked")
+    asked: list[list[str]] = []
+
+    def pages(urls, **kwargs):
+        out = {u: Verdict(u, "unknown", "said nothing") for u in urls}
+        out["https://kp/live"] = Verdict("https://kp/live", "live", "in stock")
+        out["https://kp/blocked"] = Verdict("https://kp/blocked", "blocked", "HTTP 403")
+        return out
+
+    def model(urls, **kwargs):
+        asked.append(urls)
+        return [], 0.0
+
+    outcome = reap(
+        store, assignment.id, EMPTY_MARKET, seen_keys=set(), page_check=pages, check=model
+    )
+
+    assert len(asked) == 1 and len(asked[0]) == MAX_CHECKS_PER_RUN
+    # A 403 is a real stop: no other fetcher is sent to get past it.
+    assert "https://kp/blocked" not in asked[0]
+    assert "https://kp/live" not in asked[0]
+    assert outcome.blocked == 1
+
+
+@pytest.mark.parametrize("state", ["unavailable", "gone", "not_listing"])
+def test_a_page_that_says_it_cannot_be_bought_retires_it_for_that_reason(
+    store: Store, assignment, state: str
+) -> None:
+    key = _add(store, assignment.id, "Raspberry Pi Zero 2 W", 4000.0, "https://shop/zero")
+
+    outcome = reap(
+        store, assignment.id, EMPTY_MARKET, seen_keys=set(),
+        page_check=lambda urls, **k: {u: Verdict(u, state, "nema na stanju") for u in urls},
+    )
+
+    status = store.listing_status(assignment.id, key)
+    assert status.retired_reason == state
+    assert status.page_state == state
+    assert outcome.retired == 1
+    assert store.best_findings(assignment.id) == []
+
+
+def test_a_live_page_makes_a_listing_a_best_find(store: Store, assignment) -> None:
+    key = _add(store, assignment.id, "Raspberry Pi Zero 2 W", 4000.0, "https://shop/zero")
+    assert store.best_findings(assignment.id) == []  # never checked is not verified
+
+    reap(
+        store, assignment.id, EMPTY_MARKET, seen_keys=set(),
+        page_check=lambda urls, **k: {u: Verdict(u, "live", "in stock") for u in urls},
+    )
+
+    assert [f.dedup_key for f in store.best_findings(assignment.id)] == [key]
+    assert store.unverified_findings(assignment.id) == []
 
 
 def test_a_retired_listing_that_reappears_is_alive_again(store: Store, assignment) -> None:

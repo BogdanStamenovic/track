@@ -158,6 +158,12 @@ _ADDED_COLUMNS = [
     ("findings", "listing_age_days", "REAL"),
     ("findings", "product_year", "INTEGER"),
     ("listing_status", "last_check_note", "TEXT"),
+    # What the listing's own page said, at the sighting (findings, history)
+    # and now (listing_status, current). NULL means never checked, which is
+    # reported as unverified -- never as live. See verify.py.
+    ("findings", "page_state", "TEXT"),
+    ("findings", "page_note", "TEXT"),
+    ("listing_status", "page_state", "TEXT"),
 ]
 
 
@@ -689,12 +695,15 @@ class Store:
         listing_posted_at: str | None = None,
         listing_age_days: float | None = None,
         product_year: int | None = None,
+        page_state: str | None = None,
+        page_note: str | None = None,
     ) -> Finding:
         cursor = self._conn.execute(
             "INSERT INTO findings (assignment_id, run_id, source, title, price, currency, "
             "url, dedup_key, score, is_new, found_at, reference_price, reference_n, "
             "score_basis, rationale, condition, listing_posted_at, listing_age_days, "
-            "product_year) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "product_year, page_state, page_note) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 assignment_id,
                 run_id,
@@ -715,9 +724,16 @@ class Store:
                 listing_posted_at,
                 listing_age_days,
                 product_year,
+                page_state,
+                page_note,
             ),
         )
         self._touch_listing(assignment_id, dedup_key)
+        if page_state is not None:
+            self._conn.execute(
+                "UPDATE listing_status SET page_state = ? WHERE assignment_id = ? AND dedup_key = ?",
+                (page_state, assignment_id, dedup_key),
+            )
         if peers and cursor.lastrowid is not None:
             self._conn.executemany(
                 "INSERT OR REPLACE INTO finding_comparables "
@@ -752,7 +768,7 @@ class Store:
             "ON CONFLICT(assignment_id, dedup_key) DO UPDATE SET "
             "last_seen_at = excluded.last_seen_at, times_seen = times_seen + 1, "
             "check_failures = 0, retired_at = NULL, retired_reason = NULL, "
-            "retired_note = NULL, superseded_by = NULL",
+            "retired_note = NULL, superseded_by = NULL, page_state = NULL",
             (assignment_id, dedup_key, now, now),
         )
 
@@ -812,7 +828,13 @@ class Store:
         ][:limit]
 
     def record_check(
-        self, assignment_id: str, dedup_key: str, *, conclusive: bool, note: str | None
+        self,
+        assignment_id: str,
+        dedup_key: str,
+        *,
+        conclusive: bool,
+        note: str | None,
+        page_state: str | None = None,
     ) -> int:
         """Note that a listing was re-checked. Returns the failure count after.
 
@@ -824,9 +846,10 @@ class Store:
         """
         self._conn.execute(
             "UPDATE listing_status SET last_checked_at = ?, last_check_note = ?, "
-            "check_failures = CASE WHEN ? THEN 0 ELSE check_failures + 1 END "
+            "check_failures = CASE WHEN ? THEN 0 ELSE check_failures + 1 END, "
+            "page_state = COALESCE(?, page_state) "
             "WHERE assignment_id = ? AND dedup_key = ?",
-            (_now(), note, conclusive, assignment_id, dedup_key),
+            (_now(), note, conclusive, page_state, assignment_id, dedup_key),
         )
         self._conn.commit()
         row = self._conn.execute(
@@ -838,8 +861,8 @@ class Store:
     def record_block(self, assignment_id: str, dedup_key: str, note: str | None) -> None:
         """A site refused the check. Timestamped, noted, and never counted."""
         self._conn.execute(
-            "UPDATE listing_status SET last_checked_at = ?, last_check_note = ? "
-            "WHERE assignment_id = ? AND dedup_key = ?",
+            "UPDATE listing_status SET last_checked_at = ?, last_check_note = ?, "
+            "page_state = 'blocked' WHERE assignment_id = ? AND dedup_key = ?",
             (_now(), note, assignment_id, dedup_key),
         )
         self._conn.commit()
@@ -862,9 +885,10 @@ class Store:
         """
         self._conn.execute(
             "UPDATE listing_status SET retired_at = ?, retired_reason = ?, "
-            "retired_note = COALESCE(?, retired_note), superseded_by = ? "
+            "retired_note = COALESCE(?, retired_note), superseded_by = ?, "
+            "page_state = CASE WHEN ? = 'superseded' THEN page_state ELSE ? END "
             "WHERE assignment_id = ? AND dedup_key = ?",
-            (_now(), reason, note, superseded_by, assignment_id, dedup_key),
+            (_now(), reason, note, superseded_by, reason, reason, assignment_id, dedup_key),
         )
         self._conn.commit()
 
@@ -890,18 +914,53 @@ class Store:
         ).fetchall()
         return [(row["peer_dedup_key"], row["similarity"]) for row in rows]
 
-    def best_findings(self, assignment_id: str, limit: int = 5) -> list[Finding]:
-        """Top listings by score, one entry per listing.
+    def _page_states(self, assignment_id: str) -> dict[str, str | None]:
+        return {
+            row["dedup_key"]: row["page_state"]
+            for row in self._conn.execute(
+                "SELECT dedup_key, page_state FROM listing_status "
+                "WHERE assignment_id = ? AND retired_at IS NULL",
+                (assignment_id,),
+            ).fetchall()
+        }
 
-        Ranking the raw table would fill the whole list with repeat sightings
-        of a single good listing.
+    def best_findings(self, assignment_id: str, limit: int = 5) -> list[Finding]:
+        """Top *verified* listings by score, one entry per listing.
+
+        Only listings that are not retired and whose own page was last seen
+        showing them on offer. Before this, best finds ranked every sighting
+        ever recorded -- including category pages with a snippet price and
+        ads that had answered 410 for days -- which is how "best finds" came
+        to be mostly things nobody could buy. Ranking the raw table would also
+        fill the list with repeat sightings of a single good listing.
         """
         ranked = sorted(
-            self.latest_findings(assignment_id),
+            self.verified_listings(assignment_id),
             key=lambda f: (f.score if f.score is not None else -1.0),
             reverse=True,
         )
         return ranked[:limit]
+
+    def verified_listings(self, assignment_id: str) -> list[Finding]:
+        """Latest sighting of every listing whose own page last showed it on offer."""
+        states = self._page_states(assignment_id)
+        return [
+            f for f in self.latest_findings(assignment_id) if states.get(f.dedup_key) == "live"
+        ]
+
+    def unverified_findings(self, assignment_id: str) -> list[Finding]:
+        """Listings not retired but not confirmed on offer either.
+
+        Blocked sites, pages that did not say, and listings never checked.
+        Shown apart from the best finds and labelled, never dropped: a 403 is
+        no evidence the item is gone.
+        """
+        states = self._page_states(assignment_id)
+        return [
+            f
+            for f in self.latest_findings(assignment_id)
+            if f.dedup_key in states and states[f.dedup_key] != "live"
+        ]
 
 
 def _row_to_listing_status(row: sqlite3.Row) -> ListingStatus:
@@ -918,6 +977,7 @@ def _row_to_listing_status(row: sqlite3.Row) -> ListingStatus:
         retired_reason=row["retired_reason"],
         retired_note=row["retired_note"],
         superseded_by=row["superseded_by"],
+        page_state=row["page_state"],
     )
 
 
@@ -994,4 +1054,6 @@ def _row_to_finding(row: sqlite3.Row) -> Finding:
         listing_posted_at=row["listing_posted_at"],
         listing_age_days=row["listing_age_days"],
         product_year=row["product_year"],
+        page_state=row["page_state"],
+        page_note=row["page_note"],
     )
