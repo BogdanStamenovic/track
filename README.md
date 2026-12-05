@@ -358,7 +358,9 @@ find:
 | `blocked` | 401/403/429/451, a bot check | **unverified**: listed apart, never ranked, never retired |
 | `unknown` | fetch failed, or the page said nothing | **unverified**, same |
 
-Measured on that corpus by replaying the saved pages: **precision 97.7%
+Measured on that corpus by replaying the saved pages (`prototypes/verify_eval.py
+<corpus>`; the corpus is kept at `~/.local/share/track/verify-corpus-20261205`,
+outside the repo because it is 169 MB of third-party HTML): **precision 97.7%
 (86 of 88 reported live are live), recall 97.7%, and 330 of 332 (99.4%)
 known-dead or non-listing URLs come out not-live.** Visible text means
 visible: MikroPrinc renders a hidden "Nema na stanju" button on in-stock

@@ -451,6 +451,7 @@ _UNAVAILABLE_PHRASES = (
     ("trenutno nije dostupan", "not currently available"),
     ("trenutno nije dostupno", "not currently available"),
     ("trenutno nedostupno", "not currently available"),
+    ("trenutno nedostupan", "not currently available"),
     ("u nabavci", "being procured, not in stock"),
     ("po porudžbini", "order-only"),
     ("po porudzbini", "order-only"),
